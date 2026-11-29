@@ -1,0 +1,110 @@
+{
+  "id": "demo_rainy_clocktower",
+  "title": "雨夜钟楼：雾港谜影",
+  "genre": "都市悬疑 · 互动影游",
+  "aspect_ratio": "9:16",
+  "premise": "暴雨笼罩的雾港午夜，钟楼老钟在 23:47 突然停摆。你受邀来到顶层古董钟表修复室，神秘女修复师林晚递来一块与你记忆碎片一模一样的黄铜怀表，表盘背面刻着一行新鲜划痕——「别相信零点后敲门的人」。距离零点只剩十三分钟。",
+  "cards": {
+    "characters": [
+      {
+        "id": "char_linwan",
+        "name": "林晚",
+        "role": "女主 · 古董钟表修复师",
+        "appearance": "24-year-old East Asian woman with shoulder-length softly wavy black hair, amber eyes, subtle silver hairpin, wearing a tailored dark camel trench coat over a cream turtleneck sweater, holding an antique brass pocket watch",
+        "personality": "冷静敏锐、外冷内热、说话克制但眼神藏着秘密，对时间与机械结构极为执着。",
+        "voice_desc": "清冷低柔的年轻女声，语速沉稳，雨夜中带着一丝克制的紧绷感。",
+        "image_url": "/assets/h3story/cards/char_linwan.png",
+        "enabled": true
+      }
+    ],
+    "environments": [
+      {
+        "id": "env_clocktower",
+        "name": "雾港雨夜钟楼书房",
+        "location_tag": "钟楼顶层 · 修复室",
+        "visual_desc": "Moody neo-noir antique clocktower study at midnight during heavy rain, tall arched gothic window streaming with raindrops and cool cyan neon city mist outside, warm amber brass banker's lamp on a cluttered dark oak workbench covered with gears, blueprints, and ticking wall clocks, dramatic chiaroscuro volumetric lighting, vertical 9:16 cinema.",
+        "mood": "冷暖撞色 · 暴雨悬疑",
+        "image_url": "/assets/h3story/cards/env_clocktower.png",
+        "enabled": true
+      }
+    ]
+  },
+  "current_node_id": "node_0",
+  "nodes": {
+    "node_0": {
+      "id": "node_0",
+      "parent_id": null,
+      "turn": 1,
+      "chapter": "序幕 · 停摆的 23:47",
+      "choice_taken": "开场",
+      "narration": "暴雨猛烈敲打着钟楼顶层的拱形彩窗，窗外雾港的冷蓝霓虹在水痕间扭曲闪烁。空气里弥漫着机油、旧纸张与雨水的潮湿气味。老旧的落地钟齿轮戛然而止，指针死死停在 23:47。桌灯暖黄的光晕下，林晚抬起琥珀色的眼睛看着你，将一枚仍带着余温的黄铜怀表推到桌沿。",
+      "dialogue": [
+        {
+          "speaker": "林晚",
+          "line": "你比约定的时间早到了三分钟。看看表背那行刻痕——零点钟声响起之前，我们只有一次选对的机会。",
+          "tone": "压低声音，冷静却隐隐透出急迫"
+        }
+      ],
+      "scene_summary": "雨夜钟楼书房内，林晚在暖黄台灯与窗外蓝雨霓虹的对比光影下，将停摆的黄铜怀表递向镜头。",
+      "image_prompt": "Vertical 9:16 cinematic film still, photorealistic interactive movie frame. The woman from <Picture 1> stands beside the dark oak workbench inside the rainy clocktower study from <Picture 2>, leaning slightly toward the camera while extending an antique brass pocket watch in her hand. Warm amber desk lamp illuminating her face and trench coat against cool blue rain-streaked gothic window and neon city fog behind her. Shallow depth of field, 35mm anamorphic lens flare, subtle film grain, moody suspense atmosphere, no text, no watermark.",
+      "video_prompt": "Vertical 9:16 cinematic 10-second live-action interactive movie opening shot, slow smooth dramatic push-in camera. Rain streaks heavily down the tall arched gothic window behind her as cool cyan neon city fog shimmers outside, and warm amber banker's lamp light flickers softly across the antique oak workbench covered with brass clock gears. Starting from the exact frame, the young East Asian woman blinks intently, slowly leans forward, lifts the antique brass pocket watch closer toward the viewer and gently tilts the engraved watch back into the warm light with a composed yet urgent expression. She speaks clearly and naturally in Mandarin with exact lip sync: '你比约定的时间早到了三分钟。看看表背那行刻痕——零点钟声响起之前，我们只有一次选对的机会。' At the end, she pauses, holding the viewer's gaze steadily as the distant clocktower hums in suspense. Audio: steady heavy rain tapping on arched glass, distant muffled thunder, antique brass clock ticking stopping abruptly at 23:47, clear calm young female Mandarin voice, dark neo-noir atmospheric suspense soundscape.",
+      "active_char_ids": [
+        "char_linwan"
+      ],
+      "active_env_id": "env_clocktower",
+      "choices": [
+        {
+          "id": "c1",
+          "label": "接过怀表，撬开表盖检查内部机芯与刻痕",
+          "hint": "搜证推理 · 发现隐藏机关",
+          "mood": "mystery"
+        },
+        {
+          "id": "c2",
+          "label": "直视林晚追问：这块表为什么会有我的名字缩写？",
+          "hint": "人物试探 · 提升羁绊或触发隐情",
+          "mood": "tension"
+        },
+        {
+          "id": "c3",
+          "label": "立刻走到楼梯口反锁木门，先确认楼下有没有脚步声",
+          "hint": "警惕防守 · 应对零点来客",
+          "mood": "action"
+        }
+      ],
+      "state": {
+        "location": "雾港钟楼 · 顶层修复室",
+        "time": "23:47",
+        "affinity": {
+          "林晚": 55
+        },
+        "inventory": [
+          "停摆的黄铜怀表"
+        ],
+        "flags": [
+          "序幕开启",
+          "距离零点13分钟"
+        ]
+      },
+      "image_url": "/assets/h3story/media/demo_node_0.png",
+      "video_url": "/assets/h3story/media/demo_node_0.mp4",
+      "last_frame_url": "/assets/h3story/media/demo_node_0_last.png",
+      "image_meta": {
+        "engine": "starter",
+        "width": 576,
+        "height": 1024
+      },
+      "video_meta": {
+        "engine": "comfy_local",
+        "model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "resolution": "480P",
+        "duration": 10.1,
+        "width": 480,
+        "height": 864
+      },
+      "created_at": "2026-11-28 16:00:00"
+    }
+  },
+  "created_at": "2026-11-28 16:00:00",
+  "updated_at": "2026-11-28 16:00:00"
+}

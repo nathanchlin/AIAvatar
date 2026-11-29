@@ -10,3 +10,4 @@ assets/docs_store.json
 *.log
 *.pid
 .env
+.minimax_config.json

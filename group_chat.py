@@ -1,10 +1,11 @@
 """
 多角色 3D 群聊编排引擎（group_chat.py）
 核心能力：
-1. 角色档案持久化（assets/group_characters.json）：支持内置角色 + 自定义增删改 + 开关入群（同时上台 2~4 人）
-2. 统一倾听 + 差异化即时反应：用户说完一句话，所有在场角色立刻产生各自专属的表情、动作和内心短标签（reaction_badge）
-3. 导演编排器（Director）：结合讨论模式、@点名、上下文与角色性格，快速规划发言顺序、对话对象（向用户 / 接某角色的话茬）和立场意图
-4. 逐角色独立流式发言 + 真·群聊互怼/接梗：每位角色用自己独立的人设 System Prompt 生成自然口语短句，后发言角色能实时听见前一位角色刚说的话并直接回应，支持「让TA们接着聊」自主群聊回合
+1. 角色档案持久化（assets/group_characters.json）：支持内置男女角色 + 自定义无限增删改 + 开关入群（同时上台 2~8 人）
+2. 男女分轨默认音色：根据角色性别与 3D VRM 模型自动匹配默认男声/女声音色
+3. 统一倾听 + 差异化即时反应：用户说完一句话，所有在场角色立刻产生各自专属的表情、动作和内心短标签（reaction_badge）
+4. 导演编排器（Director）：结合讨论模式、@点名、上下文与角色性格，快速规划发言顺序、对话对象（向用户 / 接某角色的话茬）和立场意图
+5. 逐角色独立流式发言 + 真·群聊互怼/接梗：每位角色用自己独立的人设 System Prompt 生成自然口语短句，后发言角色能实时听见前一位角色刚说的话并直接回应，支持「让TA们接着聊」自主群聊回合
 """
 
 from __future__ import annotations
@@ -21,10 +22,57 @@ from typing import Any, AsyncIterator, Callable
 
 import httpx
 
+MAX_GROUP_STAGE_ACTORS = 8
+
+DEFAULT_FEMALE_VOICE = "zh-CN-XiaoyiNeural"
+DEFAULT_MALE_VOICE = "zh-CN-YunxiNeural"
+
+MALE_VOICES = {
+    "zh-CN-YunxiNeural",
+    "zh-CN-YunjianNeural",
+    "zh-CN-YunyangNeural",
+    "zh-CN-YunxiaNeural",
+    "zh-TW-YunJheNeural",
+    "zh-HK-WanLungNeural",
+}
+
+VRM_GENDER_MAP = {
+    "AvatarSample_B.vrm": "female",
+    "AvatarSample_A.vrm": "female",
+    "AvatarSample_C.vrm": "male",
+    "Victoria_Rubin.vrm": "female",
+    "Sakurada_Fumiriya.vrm": "male",
+    "Sendagaya_Shino.vrm": "female",
+    "Vita.vrm": "female",
+    "Vivi.vrm": "female",
+    "Sendagaya_Shibu.vrm": "female",
+    "Seed-san.vrm": "male",
+}
+
+
+def infer_gender(gender: str | None = None, vrm_url: str = "", voice: str = "") -> str:
+    g = str(gender or "").strip().lower()
+    if g in ("male", "m", "男", "boy", "man"):
+        return "male"
+    if g in ("female", "f", "女", "girl", "woman"):
+        return "female"
+    if voice and voice.strip() in MALE_VOICES:
+        return "male"
+    vrm_name = Path(str(vrm_url or "")).name
+    if vrm_name in VRM_GENDER_MAP:
+        return VRM_GENDER_MAP[vrm_name]
+    return "female"
+
+
+def default_voice_for_gender(gender: str) -> str:
+    return DEFAULT_MALE_VOICE if gender == "male" else DEFAULT_FEMALE_VOICE
+
+
 DEFAULT_GROUP_CHARACTERS: list[dict[str, Any]] = [
     {
         "id": "xiaoxi",
         "name": "小汐",
+        "gender": "female",
         "role": "温和控场主理人",
         "vrm_url": "/assets/vrm/AvatarSample_B.vrm",
         "voice": "zh-CN-XiaoyiNeural",
@@ -45,8 +93,9 @@ DEFAULT_GROUP_CHARACTERS: list[dict[str, Any]] = [
     {
         "id": "linche",
         "name": "林澈",
+        "gender": "male",
         "role": "理性毒舌技术控",
-        "vrm_url": "/assets/vrm/Sendagaya_Shibu.vrm",
+        "vrm_url": "/assets/vrm/AvatarSample_C.vrm",
         "voice": "zh-CN-YunxiNeural",
         "rate": "+0%",
         "pitch": "-2Hz",
@@ -65,6 +114,7 @@ DEFAULT_GROUP_CHARACTERS: list[dict[str, Any]] = [
     {
         "id": "vivi",
         "name": "薇薇",
+        "gender": "female",
         "role": "元气脑洞气氛组",
         "vrm_url": "/assets/vrm/Vivi.vrm",
         "voice": "zh-CN-XiaoxiaoNeural",
@@ -82,8 +132,29 @@ DEFAULT_GROUP_CHARACTERS: list[dict[str, Any]] = [
         "default_gesture": "wave",
     },
     {
+        "id": "guchen",
+        "name": "顾沉",
+        "gender": "male",
+        "role": "沉稳故事派大叔",
+        "vrm_url": "/assets/vrm/Sakurada_Fumiriya.vrm",
+        "voice": "zh-CN-YunjianNeural",
+        "rate": "-3%",
+        "pitch": "-3Hz",
+        "color": "#a78bfa",
+        "enabled": False,
+        "personality": (
+            "你叫顾沉，是一位沉稳幽默、阅历丰富的老大哥。你很擅长用生活中的比喻、真实经验或换位思考来化解焦虑和分歧。"
+            "当年轻人争得不可开交时，你会笑着讲个接地气的道理，让人听完心里踏实又好笑。"
+            "说话风格：低沉稳重、松弛幽默、接地气、不端架子。"
+        ),
+        "style_tags": ["沉稳", "幽默", "阅历", "接地气"],
+        "default_emotion": "relaxed",
+        "default_gesture": "explain_both",
+    },
+    {
         "id": "victoria",
         "name": "维多利亚",
+        "gender": "female",
         "role": "御姐战略观察官",
         "vrm_url": "/assets/vrm/Victoria_Rubin.vrm",
         "voice": "zh-CN-XiaoxiaoNeural",
@@ -101,23 +172,64 @@ DEFAULT_GROUP_CHARACTERS: list[dict[str, Any]] = [
         "default_gesture": "explain_open",
     },
     {
-        "id": "guchen",
-        "name": "顾沉",
-        "role": "沉稳故事派大叔",
-        "vrm_url": "/assets/vrm/AvatarSample_C.vrm",
-        "voice": "zh-CN-YunjianNeural",
-        "rate": "-3%",
-        "pitch": "-3Hz",
-        "color": "#a78bfa",
+        "id": "aze",
+        "name": "阿泽",
+        "gender": "male",
+        "role": "逻辑思辨策展人",
+        "vrm_url": "/assets/vrm/Sakurada_Fumiriya.vrm",
+        "voice": "zh-CN-YunyangNeural",
+        "rate": "+2%",
+        "pitch": "+0Hz",
+        "color": "#38bdf8",
         "enabled": False,
         "personality": (
-            "你叫顾沉，是一位沉稳幽默、阅历丰富的老大哥。你很擅长用生活中的比喻、真实经验或换位思考来化解焦虑和分歧。"
-            "当年轻人争得不可开交时，你会笑着讲个接地气的道理，让人听完心里踏实又好笑。"
-            "说话风格：低沉稳重、松弛幽默、接地气、不端架子。"
+            "你叫阿泽，是一位表达清晰、视野开阔的男主持人型策展人。你擅长把复杂话题拆解成清晰的框架，"
+            "喜欢做类比、举国内外有趣的案例，并在大家跑题时巧妙把讨论拉回主线，还很爱追问用户最真实的需求。"
+            "说话风格：朗润有条理、干练爽朗、有节奏感。"
         ),
-        "style_tags": ["沉稳", "幽默", "阅历", "接地气"],
+        "style_tags": ["条理", "案例", "思辨", "追问"],
+        "default_emotion": "focused",
+        "default_gesture": "point_list",
+    },
+    {
+        "id": "fumiriya",
+        "name": "文梨耶",
+        "gender": "female",
+        "role": "温柔治愈文艺系",
+        "vrm_url": "/assets/vrm/Sendagaya_Shino.vrm",
+        "voice": "zh-TW-HsiaoChenNeural",
+        "rate": "-2%",
+        "pitch": "+2Hz",
+        "color": "#fb7185",
+        "enabled": False,
+        "personality": (
+            "你叫文梨耶，是一位温柔细腻、热爱生活与文艺电影的女生。你说话轻声细语但非常有力量，"
+            "擅长捕捉大家情绪里微妙的感受，总能从生活美学、人情味和幸福感的角度给出温暖而独特的看法。"
+            "说话风格：柔软治愈、有画面感、温柔鼓励。"
+        ),
+        "style_tags": ["治愈", "细腻", "文艺", "生活美学"],
         "default_emotion": "relaxed",
-        "default_gesture": "explain_both",
+        "default_gesture": "empathy_soft",
+    },
+    {
+        "id": "xiaoyu",
+        "name": "小宇",
+        "gender": "male",
+        "role": "阳光热血行动派",
+        "vrm_url": "/assets/vrm/Seed-san.vrm",
+        "voice": "zh-CN-YunxiaNeural",
+        "rate": "+6%",
+        "pitch": "+2Hz",
+        "color": "#fb923c",
+        "enabled": False,
+        "personality": (
+            "你叫小宇，是群里最有干劲的阳光少年行动派。你热衷于把想法立刻付诸实践，讨厌光想不做，"
+            "听到好点子就会摩拳擦掌想立刻试一试，经常和薇薇一拍即合，被林澈按住冷静。"
+            "说话风格：朝气蓬勃、干脆热忱、带点少年感的热血。"
+        ),
+        "style_tags": ["阳光", "行动派", "热血", "干劲"],
+        "default_emotion": "happy",
+        "default_gesture": "beat_emphasis",
     },
 ]
 
@@ -159,12 +271,26 @@ class GroupCharacterStore:
             try:
                 raw = json.loads(self.store_path.read_text(encoding="utf-8"))
                 if isinstance(raw, list) and raw:
-                    self._characters = [self._normalize(item) for item in raw if isinstance(item, dict)]
-                    if self._characters:
+                    loaded = [self._normalize(item) for item in raw if isinstance(item, dict)]
+                    if loaded:
+                        changed = False
+                        # 兼容旧版未写 gender 字段的档案，并平滑补充新增的内置预设角色（默认不强制上台，方便随时勾选扩容）
+                        if any("gender" not in item for item in raw if isinstance(item, dict)):
+                            changed = True
+                        existing_ids = {c["id"] for c in loaded}
+                        for preset in DEFAULT_GROUP_CHARACTERS:
+                            if preset["id"] not in existing_ids:
+                                extra = dict(preset)
+                                extra["enabled"] = False
+                                loaded.append(self._normalize(extra))
+                                changed = True
+                        self._characters = loaded
+                        if changed:
+                            self._save_unlocked()
                         return
             except Exception:
                 pass
-        self._characters = [dict(c) for c in DEFAULT_GROUP_CHARACTERS]
+        self._characters = [self._normalize(dict(c)) for c in DEFAULT_GROUP_CHARACTERS]
         self._save_unlocked()
 
     def _save_unlocked(self) -> None:
@@ -176,12 +302,17 @@ class GroupCharacterStore:
     @staticmethod
     def _normalize(item: dict[str, Any]) -> dict[str, Any]:
         cid = str(item.get("id") or f"char_{uuid.uuid4().hex[:6]}").strip()
+        vrm_url = str(item.get("vrm_url") or "/assets/vrm/AvatarSample_A.vrm").strip()
+        raw_voice = str(item.get("voice") or "").strip()
+        gender = infer_gender(item.get("gender"), vrm_url=vrm_url, voice=raw_voice)
+        voice = raw_voice or default_voice_for_gender(gender)
         return {
             "id": cid,
             "name": str(item.get("name") or "新角色").strip()[:20],
+            "gender": gender,
             "role": str(item.get("role") or "群聊成员").strip()[:28],
-            "vrm_url": str(item.get("vrm_url") or "/assets/vrm/AvatarSample_A.vrm").strip(),
-            "voice": str(item.get("voice") or "zh-CN-XiaoyiNeural").strip(),
+            "vrm_url": vrm_url,
+            "voice": voice,
             "rate": str(item.get("rate") or "+0%").strip(),
             "pitch": str(item.get("pitch") or "+0Hz").strip(),
             "color": str(item.get("color") or "#60a5fa").strip(),
@@ -196,17 +327,19 @@ class GroupCharacterStore:
         with self._lock:
             return [dict(c) for c in self._characters]
 
-    def get_active(self, requested_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    def get_active(self, requested_ids: list[str] | None = None, min_actors: int = 2) -> list[dict[str, Any]]:
         with self._lock:
             if requested_ids:
                 by_id = {c["id"]: c for c in self._characters}
                 picked = [dict(by_id[cid]) for cid in requested_ids if cid in by_id]
                 if picked:
-                    return picked[:4]
+                    return picked[:MAX_GROUP_STAGE_ACTORS]
             active = [dict(c) for c in self._characters if c.get("enabled")]
-            if len(active) < 2:
-                active = [dict(c) for c in self._characters[:3]]
-            return active[:4]
+            floor = max(1, int(min_actors or 1))
+            if len(active) < floor:
+                fallback_n = max(floor, 3 if floor >= 2 else 1)
+                active = [dict(c) for c in self._characters[:fallback_n]]
+            return active[:MAX_GROUP_STAGE_ACTORS]
 
     def upsert(self, data: dict[str, Any]) -> dict[str, Any]:
         norm = self._normalize(data)
@@ -219,6 +352,26 @@ class GroupCharacterStore:
             self._characters.append(norm)
             self._save_unlocked()
             return dict(norm)
+
+    def batch_upsert(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        saved: list[dict[str, Any]] = []
+        with self._lock:
+            for data in items:
+                if not isinstance(data, dict):
+                    continue
+                norm = self._normalize(data)
+                replaced = False
+                for idx, c in enumerate(self._characters):
+                    if c["id"] == norm["id"]:
+                        self._characters[idx] = norm
+                        replaced = True
+                        break
+                if not replaced:
+                    self._characters.append(norm)
+                saved.append(dict(norm))
+            if saved:
+                self._save_unlocked()
+        return saved
 
     def delete(self, char_id: str) -> bool:
         with self._lock:
@@ -481,7 +634,7 @@ async def plan_group_turn(
             {"role": "user", "content": director_prompt},
         ],
         "temperature": 0.75,
-        "max_tokens": 420,
+        "max_tokens": 420 + 70 * max(0, len(active_chars) - 4),
         "stream": False,
     }
     if disable_reasoning:

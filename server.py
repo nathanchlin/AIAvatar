@@ -52,24 +52,49 @@ BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 CLIPS_DIR = ASSETS_DIR / "clips"
 VRM_DIR = ASSETS_DIR / "vrm"
+VRMA_DIR = ASSETS_DIR / "vrma"
 STATIC_DIR = BASE_DIR / "static"
 MODELS_DIR = BASE_DIR / "models"
 DOCS_STORE_PATH = ASSETS_DIR / "docs_store.json"
 GROUP_CHARS_PATH = ASSETS_DIR / "group_characters.json"
 
-from group_chat import GroupCharacterStore, stream_group_conversation
+from group_chat import GroupCharacterStore, MAX_GROUP_STAGE_ACTORS, stream_group_conversation
+from drama_engine import DRAMA_PRESETS, DRAMA_STYLES, stream_drama_performance
+from h3_story_engine import (
+    CLOUD_STORY_VIDEO_MODELS,
+    DEFAULT_STORY_ID,
+    H3_IMAGE_ASPECT_SIZES,
+    H3_STORY_PRESETS,
+    H3StoryManager,
+)
+from minimax_cloud import (
+    BGM_MOOD_PRESETS,
+    CLOUD_LIPSYNC_PRESETS,
+    MiniMaxCloudManager,
+)
 
 group_store = GroupCharacterStore(GROUP_CHARS_PATH)
+minimax_cloud = MiniMaxCloudManager(ASSETS_DIR, CLIPS_DIR, config_dir=BASE_DIR)
 
 ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 VRM_DIR.mkdir(parents=True, exist_ok=True)
+VRMA_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
+COMFY_IMAGE_URL = os.environ.get("COMFY_IMAGE_URL", "http://127.0.0.1:8189").rstrip("/")
+h3_story_mgr = H3StoryManager(
+    ASSETS_DIR,
+    default_comfy_url=COMFY_URL,
+    default_image_comfy_url=COMFY_IMAGE_URL,
+    minimax_cloud=minimax_cloud,
+)
 DEFAULT_LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080/v1/chat/completions")
 DEFAULT_LLM_MODEL = os.environ.get("LLM_MODEL", "local-model")
-DEFAULT_VOICE = os.environ.get("TTS_VOICE", "zh-CN-XiaoyiNeural")
+DEFAULT_FEMALE_VOICE = os.environ.get("TTS_VOICE", "zh-CN-XiaoyiNeural")
+DEFAULT_MALE_VOICE = os.environ.get("TTS_MALE_VOICE", "zh-CN-YunxiNeural")
+DEFAULT_VOICE = DEFAULT_FEMALE_VOICE
 
 SILERO_VAD_PATH = MODELS_DIR / "silero_vad.onnx"
 SENSEVOICE_DIR = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
@@ -113,26 +138,43 @@ LIPSYNC_PRESETS = {
 }
 
 KOKORO_VOICE_MAP = {
+    # 女声音色（已实测 F0 ≈ 217~247 Hz）
     "zh-CN-XiaoyiNeural": 50,
-    "zh-CN-XiaoxiaoNeural": 46,
+    "zh-CN-XiaoxiaoNeural": 47,
     "zh-CN-XiaohanNeural": 54,
     "zh-CN-liaoning-XiaobeiNeural": 48,
     "zh-CN-shaanxi-XiaoniNeural": 52,
+    "zh-TW-HsiaoChenNeural": 51,
+    "zh-TW-HsiaoYuNeural": 53,
+    "zh-HK-HiuGaaiNeural": 49,
+    "zh-HK-HiuMaanNeural": 55,
+    # 男声音色（已实测 F0 ≈ 107~136 Hz）
     "zh-CN-YunxiNeural": 92,
     "zh-CN-YunjianNeural": 96,
     "zh-CN-YunyangNeural": 94,
     "zh-CN-YunxiaNeural": 90,
+    "zh-TW-YunJheNeural": 100,
+    "zh-HK-WanLungNeural": 102,
+}
+
+MALE_VOICE_SET = {
+    "zh-CN-YunxiNeural",
+    "zh-CN-YunjianNeural",
+    "zh-CN-YunyangNeural",
+    "zh-CN-YunxiaNeural",
+    "zh-TW-YunJheNeural",
+    "zh-HK-WanLungNeural",
 }
 
 class SmartGZipMiddleware(GZipMiddleware):
     """对 JS/HTML/JSON/CSS 开启 GZip 压缩加速公网/花生壳加载，跳过 SSE 与已压缩/流式编译二进制文件（保留精确 Content-Length 供进度条与 WASM 使用）。"""
 
-    _SKIP_EXTS = (".vrm", ".mp4", ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".wav", ".ogg", ".zip", ".wasm", ".tflite")
+    _SKIP_EXTS = (".vrm", ".vrma", ".fbx", ".mp4", ".m4a", ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".wav", ".ogg", ".zip", ".wasm", ".tflite")
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
             path = (scope.get("path") or "").lower()
-            if path.startswith("/api/chat/stream") or path.endswith(self._SKIP_EXTS):
+            if path.endswith("/stream") or path.endswith(self._SKIP_EXTS):
                 await self.app(scope, receive, send)
                 return
         await super().__call__(scope, receive, send)
@@ -154,8 +196,10 @@ async def add_cache_headers(request: Request, call_next):
     path = request.url.path
     if path.startswith("/static/vendor/") or path.startswith("/assets/vrm/"):
         response.headers["Cache-Control"] = "public, max-age=604800, immutable"
-    elif path.startswith("/static/"):
+    elif path.startswith("/assets/vrma/"):
         response.headers["Cache-Control"] = "public, max-age=3600"
+    elif path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 regen_state: dict[str, Any] = {
@@ -174,6 +218,8 @@ _kokoro_lock = threading.Lock()
 _whisper_model = None
 _whisper_lock = threading.Lock()
 _lipsync_lock = asyncio.Lock()
+_cloud_lipsync_sem = asyncio.Semaphore(3)
+_cloud_lipsync_inflight = 0
 _lipsync_busy = False
 _edge_tts_disabled_until = 0.0
 _edge_consecutive_failures = 0
@@ -446,9 +492,10 @@ class TTSRequest(BaseModel):
 class GroupCharacterUpsertRequest(BaseModel):
     id: str = ""
     name: str
+    gender: str = ""
     role: str = "群聊成员"
     vrm_url: str = "/assets/vrm/AvatarSample_A.vrm"
-    voice: str = "zh-CN-XiaoyiNeural"
+    voice: str = ""
     rate: str = "+0%"
     pitch: str = "+0Hz"
     color: str = "#60a5fa"
@@ -457,6 +504,10 @@ class GroupCharacterUpsertRequest(BaseModel):
     style_tags: list[str] = []
     default_emotion: str = "relaxed"
     default_gesture: str = "nod_agree"
+
+
+class GroupCharactersBatchRequest(BaseModel):
+    characters: list[GroupCharacterUpsertRequest] = []
 
 
 class GroupChatRequest(BaseModel):
@@ -473,14 +524,64 @@ class GroupChatRequest(BaseModel):
     web_search: str = "auto"
 
 
+class DramaRequest(BaseModel):
+    topic: str = ""
+    style: str = "jubensha"  # "jubensha" | "suspense" | "comedy" | "workplace" | "warm" | "romance" | "scifi"
+    length: str = "medium"  # "short" | "medium" | "long"
+    scene_preset: str = "auto"  # "auto" | "living_day" | "living_evening" | "studio"
+    posture: str = "auto"  # "auto" | "stand" | "sofa"
+    include_narrator: bool = True
+    character_ids: list[str] = []
+    players: list[dict[str, Any]] = []
+    active_player: str = ""
+    act_summaries: list[str] = []
+    previous_beats: list[dict[str, Any]] = []
+    previous_meta: dict[str, Any] | None = None
+    director_note: str = ""
+    act_round: int = 1
+    total_rounds: int = 0
+    discovered_clues: list[dict[str, Any]] = []
+    accused_id: str = ""
+    force_reveal: bool = False
+    llm_url: str = DEFAULT_LLM_URL
+    llm_model: str = DEFAULT_LLM_MODEL
+    api_key: str = ""
+    use_docs: bool = False
+
+
 class LipSyncRequest(BaseModel):
     text: str
     voice: str = DEFAULT_VOICE
     engine: str = "auto"
-    quality: str = "realtime"
+    quality: str = "api_highspeed_480p"
+    provider: str = "auto"  # "auto" | "minimax_api" | "comfy"
+    minimax_api_key: str = ""
     emotion: str = "neutral"
     custom_tts_url: str = ""
     custom_api_key: str = ""
+
+
+class MiniMaxConfigRequest(BaseModel):
+    api_key: str | None = None
+    base_url: str | None = None
+    default_video_model: str | None = None
+    default_bgm_model: str | None = None
+
+
+class MiniMaxTestRequest(BaseModel):
+    api_key: str = ""
+    base_url: str = ""
+
+
+class DramaBgmGenerateRequest(BaseModel):
+    topic: str = ""
+    style: str = "jubensha"
+    title: str = ""
+    mood_hint: str = ""
+    scene_preset: str = ""
+    duration: int = 12
+    force_regenerate: bool = False
+    minimax_api_key: str = ""
 
 
 class DocPathRequest(BaseModel):
@@ -501,6 +602,103 @@ class RegenRequest(BaseModel):
     states: list[str] = ["idle", "listening", "talking"]
     skip_anchor: bool = True
     anchor_prompt: str = ""
+
+
+class H3StoryConfigRequest(BaseModel):
+    comfy_url: str | None = None
+    image_comfy_url: str | None = None
+    default_quality: str | None = None
+    default_engine: str | None = None
+    cloud_video_model: str | None = None
+    default_video_mode: str | None = None
+    auto_generate_media: str | None = None
+    video_duration: int | None = None
+    video_resolution: str | None = None
+    free_vram_after: bool | None = None
+    use_prev_last_frame: bool | None = None
+
+
+class H3StoryCreateRequest(BaseModel):
+    title: str = "新互动影游"
+    premise: str = ""
+    genre: str = "互动影游 · 9:16"
+    copy_default_cards: bool = True
+
+
+class H3StoryCardUpsertRequest(BaseModel):
+    card_type: str = "character"  # character | environment
+    id: str = ""
+    name: str = ""
+    role: str = ""
+    appearance: str = ""
+    personality: str = ""
+    voice_desc: str = ""
+    location_tag: str = ""
+    visual_desc: str = ""
+    mood: str = ""
+    image_url: str = ""
+    enabled: bool = True
+
+
+class H3StorySelectNodeRequest(BaseModel):
+    node_id: str
+
+
+class H3StoryAdvanceRequest(BaseModel):
+    choice_text: str
+    parent_node_id: str | None = None
+    llm_url: str = DEFAULT_LLM_URL
+    llm_model: str = DEFAULT_LLM_MODEL
+    api_key: str = ""
+    auto_media: str = ""  # "" -> use saved config; "video" | "both" | "image" | "none"
+    quality: str = ""
+    video_mode: str = ""
+    engine: str = ""
+    cloud_video_model: str = ""
+    video_duration: int | None = None
+    video_resolution: str = ""
+    comfy_url: str = ""
+    image_comfy_url: str = ""
+    use_prev_last_frame: bool | None = None
+
+
+class H3StoryMediaGenRequest(BaseModel):
+    quality: str = "fast"
+    video_mode: str = "fl2va"
+    engine: str = ""
+    cloud_video_model: str = ""
+    video_duration: int | None = None
+    video_resolution: str = ""
+    prompt_override: str = ""
+    comfy_url: str = ""
+    image_comfy_url: str = ""
+    use_prev_last_frame: bool = True
+
+
+class H3StoryCardGenRequest(BaseModel):
+    prompt: str
+    quality: str = "fast"
+    engine: str = ""
+    comfy_url: str = ""
+    image_comfy_url: str = ""
+
+
+class H3ImageGenerateRequest(BaseModel):
+    prompt: str
+    ref_urls: list[str] = []
+    aspect_ratio: str = "9:16"
+    width: int | None = None
+    height: int | None = None
+    steps: int | None = 6
+    seed: int | None = None
+    engine: str = "comfy_local"  # comfy_local | auto | minimax_cloud
+    comfy_url: str = ""
+    image_comfy_url: str = ""
+    set_as_anchor: bool = False
+
+
+class H3ImageSetAnchorRequest(BaseModel):
+    image_url: str
 
 
 def extract_text_from_bytes(filename: str, raw: bytes) -> str:
@@ -749,15 +947,21 @@ def _kokoro_synthesize_wav(text: str, voice: str = DEFAULT_VOICE, rate: str = "+
     return buf.getvalue()
 
 
-def _sapi_synthesize_wav_utf8(text: str) -> bytes:
+def _sapi_synthesize_wav_utf8(text: str, voice: str = DEFAULT_VOICE) -> bytes:
     b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    want_male = (voice or "").strip() in MALE_VOICE_SET
+    sapi_voice_cmd = (
+        "try { $s.SelectVoice('Microsoft Kangkang Desktop') } catch { try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Male) } catch {} };"
+        if want_male
+        else "try { $s.SelectVoice('Microsoft Huihui Desktop') } catch { try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {} };"
+    )
     with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
         wav_path = Path(tmp.name)
     try:
         ps_script = (
             "Add-Type -AssemblyName System.Speech;"
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-            "try { $s.SelectVoice('Microsoft Huihui Desktop') } catch {};"
+            f"{sapi_voice_cmd}"
             "$s.Rate = 1;"
             f"$s.SetOutputToWaveFile('{str(wav_path)}');"
             f"$txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'));"
@@ -884,7 +1088,7 @@ async def synthesize_tts_with_marks(
 
     if sys.platform == "win32":
         print(f"[TTS] using windows-sapi fallback (engine={engine})", flush=True)
-        wav_bytes = await asyncio.to_thread(_sapi_synthesize_wav_utf8, text)
+        wav_bytes = await asyncio.to_thread(_sapi_synthesize_wav_utf8, text, voice)
         return wav_bytes, "audio/wav", "windows-sapi", []
     raise RuntimeError("Linux 环境下 Edge TTS 与本地 Kokoro 均不可用，请检查网络或执行 python setup_voice_models.py 安装 Kokoro 本地离线音色")
 
@@ -1004,6 +1208,12 @@ def _run_comfy_lipsync_sync(
 
     t0 = time.time()
     with httpx.Client(timeout=240.0, trust_env=False) as client:
+        # 显存协同：本地 8188 渲染对口型前，若 8189 H3 Image 服务在线则先释放其缓存显存
+        if COMFY_IMAGE_URL and COMFY_IMAGE_URL != COMFY_URL:
+            try:
+                client.post(f"{COMFY_IMAGE_URL}/free", json={"unload_models": True, "free_memory": True}, timeout=2.0)
+            except Exception:
+                pass
         if not _comfy_anchor_uploaded:
             r_img = client.post(
                 f"{COMFY_URL}/upload/image",
@@ -1184,7 +1394,13 @@ async def _warmup_voice_models() -> None:
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @app.get("/favicon.ico")
@@ -1209,7 +1425,9 @@ async def api_status() -> dict[str, Any]:
             manifest = {}
 
     comfy_ok = False
+    comfy_image_ok = False
     llm_ok = False
+    img_url_cfg = (h3_story_mgr.get_config().get("image_comfy_url") or COMFY_IMAGE_URL).rstrip("/")
     async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
         try:
             r = await client.get(f"{COMFY_URL}/system_stats")
@@ -1217,8 +1435,16 @@ async def api_status() -> dict[str, Any]:
         except Exception:
             pass
         try:
+            r_img = await client.get(f"{img_url_cfg}/object_info/MiniMaxH3ImageConditioning")
+            if r_img.status_code == 200:
+                d_img = r_img.json()
+                comfy_image_ok = isinstance(d_img, dict) and "MiniMaxH3ImageConditioning" in d_img
+        except Exception:
+            pass
+        try:
             base_llm = DEFAULT_LLM_URL.split("/v1/")[0]
-            for probe_path in ("/health", "/api/tags", "/v1/models"):
+            probe_paths = ("/api/tags", "/v1/models", "/health") if ":11434" in base_llm else ("/health", "/api/tags", "/v1/models")
+            for probe_path in probe_paths:
                 r = await client.get(base_llm + probe_path)
                 if r.status_code == 200:
                     llm_ok = True
@@ -1231,19 +1457,27 @@ async def api_status() -> dict[str, Any]:
         docs_count = len(enabled_docs)
         docs_chars = sum(len(d.get("content", "")) for d in enabled_docs)
 
+    mm_status = minimax_cloud.get_public_status()
     return {
         "assets": assets,
         "ready": all(assets[k] for k in ("idle", "talking")),
         "manifest": manifest,
         "comfy_online": comfy_ok,
+        "comfy_image_online": comfy_image_ok,
+        "comfy_image_url": img_url_cfg,
+        "minimax_api": mm_status,
+        "lipsync_ready": bool(comfy_ok or mm_status.get("configured")),
         "llm_online": llm_ok,
         "default_llm_url": DEFAULT_LLM_URL,
         "default_llm_model": DEFAULT_LLM_MODEL,
         "default_voice": DEFAULT_VOICE,
+        "default_female_voice": DEFAULT_FEMALE_VOICE,
+        "default_male_voice": DEFAULT_MALE_VOICE,
+        "max_group_actors": MAX_GROUP_STAGE_ACTORS,
         "regen": regen_state,
         "docs_count": docs_count,
         "docs_chars": docs_chars,
-        "lipsync_busy": _lipsync_busy,
+        "lipsync_busy": _lipsync_busy or (_cloud_lipsync_inflight > 0),
         "https_enabled": bool(_https_runtime.get("enabled")),
         "https_port": int(_https_runtime.get("port", 8766)),
         "voice_stack": {
@@ -2039,6 +2273,14 @@ async def api_group_characters_upsert(req: GroupCharacterUpsertRequest) -> dict[
     return {"ok": True, "character": saved, "characters": group_store.list_all()}
 
 
+@app.post("/api/group/characters/batch")
+async def api_group_characters_batch(req: GroupCharactersBatchRequest) -> dict[str, Any]:
+    if not req.characters:
+        raise HTTPException(status_code=400, detail="请至少提供 1 位角色信息")
+    saved = group_store.batch_upsert([c.model_dump() for c in req.characters[:16]])
+    return {"ok": True, "saved": saved, "characters": group_store.list_all()}
+
+
 @app.delete("/api/group/characters/{char_id}")
 async def api_group_characters_delete(char_id: str) -> dict[str, Any]:
     ok = group_store.delete(char_id)
@@ -2090,7 +2332,7 @@ async def api_group_stream(req: GroupChatRequest) -> StreamingResponse:
             history=req.history,
             active_chars=active_chars,
             group_mode=req.group_mode,
-            speaker_budget=max(1, min(4, int(req.speaker_budget or 3))),
+            speaker_budget=max(1, min(MAX_GROUP_STAGE_ACTORS, int(req.speaker_budget or 3))),
             continue_only=req.continue_only,
             llm_url=llm_url,
             llm_model=llm_model,
@@ -2118,9 +2360,491 @@ async def api_group_stream(req: GroupChatRequest) -> StreamingResponse:
     )
 
 
+@app.get("/api/drama/presets")
+async def api_drama_presets() -> dict[str, Any]:
+    return {
+        "presets": DRAMA_PRESETS,
+        "styles": [{"id": k, "label": v["label"]} for k, v in DRAMA_STYLES.items()],
+    }
+
+
+@app.post("/api/drama/stream")
+async def api_drama_stream(req: DramaRequest) -> StreamingResponse:
+    """3D 情景短剧 / 剧本杀流式导演引擎：按主题/案件与推进阶段实时生成并推送片头设定与逐拍演出指令。"""
+    topic = (req.topic or "").strip()
+    director_note = (req.director_note or "").strip()
+    if not topic and not director_note and not req.accused_id and not req.force_reveal:
+        raise HTTPException(status_code=400, detail="请提供剧本主题或导演加戏指令")
+    if not topic:
+        topic = director_note or str((req.previous_meta or {}).get("title") or "沉浸式剧本杀")
+
+    active_chars = group_store.get_active(req.character_ids or None, min_actors=1)
+    llm_url, llm_model, is_local = _resolve_llm_target(req.llm_url, req.llm_model)
+    disable_reasoning = _should_disable_reasoning(llm_url, llm_model, is_local)
+
+    docs_context = ""
+    used_docs: list[str] = []
+    if req.use_docs:
+        docs_context, used_docs = build_docs_context(topic or director_note, max_chars=2000)
+
+    async def event_gen() -> AsyncIterator[str]:
+        async for chunk in stream_drama_performance(
+            topic=topic,
+            style=req.style,
+            length=req.length,
+            scene_preset=req.scene_preset,
+            posture=req.posture,
+            include_narrator=req.include_narrator,
+            active_chars=active_chars,
+            players=req.players,
+            active_player=(req.active_player or "").strip(),
+            act_summaries=req.act_summaries,
+            previous_beats=req.previous_beats,
+            previous_meta=req.previous_meta,
+            director_note=director_note,
+            llm_url=llm_url,
+            llm_model=llm_model,
+            api_key=req.api_key,
+            is_local=is_local,
+            disable_reasoning=disable_reasoning,
+            docs_context=docs_context,
+            used_docs=used_docs,
+            sanitize_fn=sanitize_for_tts,
+            clean_fn=clean_spoken_text,
+            detect_emo_fn=detect_emotion_and_gesture,
+            act_round=max(1, int(req.act_round or 1)),
+            total_rounds=max(0, min(30, int(req.total_rounds or 0))),
+            discovered_clues=req.discovered_clues,
+            accused_id=(req.accused_id or "").strip(),
+            force_reveal=bool(req.force_reveal),
+        ):
+            yield chunk
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/minimax/config")
+async def api_minimax_get_config() -> dict[str, Any]:
+    return {
+        "ok": True,
+        **minimax_cloud.get_public_status(),
+        "cloud_presets": [
+            {"id": k, "label": v["label"], "model": v["model"], "resolution": v["resolution"]}
+            for k, v in CLOUD_LIPSYNC_PRESETS.items()
+        ],
+    }
+
+
+@app.post("/api/minimax/config")
+async def api_minimax_set_config(req: MiniMaxConfigRequest) -> dict[str, Any]:
+    status = minimax_cloud.update_config(
+        api_key=req.api_key,
+        base_url=req.base_url,
+        default_video_model=req.default_video_model,
+        default_bgm_model=req.default_bgm_model,
+    )
+    return {"ok": True, **status}
+
+
+@app.post("/api/minimax/test")
+async def api_minimax_test(req: MiniMaxTestRequest) -> dict[str, Any]:
+    return await asyncio.to_thread(minimax_cloud.test_connection, req.api_key, req.base_url)
+
+
+@app.get("/api/drama/bgm/list")
+async def api_drama_bgm_list() -> dict[str, Any]:
+    return {"ok": True, **minimax_cloud.list_bgm_tracks()}
+
+
+@app.post("/api/drama/bgm/generate")
+async def api_drama_bgm_generate(req: DramaBgmGenerateRequest) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            minimax_cloud.generate_drama_bgm,
+            topic=req.topic,
+            style=req.style,
+            title=req.title,
+            mood_hint=req.mood_hint,
+            scene_preset=req.scene_preset,
+            duration=req.duration,
+            force_regenerate=req.force_regenerate,
+            override_key=req.minimax_api_key,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"剧本杀氛围 BGM 生成失败: {exc}") from exc
+
+
+@app.get("/api/h3story/status")
+async def api_h3story_status(comfy_url: str = "", image_comfy_url: str = "") -> dict[str, Any]:
+    engines = await asyncio.to_thread(h3_story_mgr.probe_engines, comfy_url, image_comfy_url)
+    return {
+        "ok": True,
+        "default_story_id": DEFAULT_STORY_ID,
+        "config": h3_story_mgr.get_config(),
+        "engines": engines,
+        "minimax": minimax_cloud.get_public_status(),
+        "cloud_models": list(CLOUD_STORY_VIDEO_MODELS.values()),
+        "presets": H3_STORY_PRESETS,
+        "stories": h3_story_mgr.list_stories(),
+    }
+
+
+@app.post("/api/h3story/config")
+async def api_h3story_config(req: H3StoryConfigRequest) -> dict[str, Any]:
+    cfg = h3_story_mgr.update_config(req.model_dump())
+    engines = await asyncio.to_thread(
+        h3_story_mgr.probe_engines,
+        cfg.get("comfy_url", ""),
+        cfg.get("image_comfy_url", ""),
+    )
+    return {
+        "ok": True,
+        "config": cfg,
+        "engines": engines,
+        "minimax": minimax_cloud.get_public_status(),
+        "cloud_models": list(CLOUD_STORY_VIDEO_MODELS.values()),
+    }
+
+
+@app.get("/api/h3story/stories")
+async def api_h3story_list() -> dict[str, Any]:
+    return {"ok": True, "default_story_id": DEFAULT_STORY_ID, "stories": h3_story_mgr.list_stories()}
+
+
+@app.post("/api/h3story/stories")
+async def api_h3story_create(req: H3StoryCreateRequest) -> dict[str, Any]:
+    story = h3_story_mgr.create_story(
+        title=req.title,
+        premise=req.premise,
+        genre=req.genre,
+        copy_default_cards=req.copy_default_cards,
+    )
+    return {"ok": True, "story": story, "stories": h3_story_mgr.list_stories()}
+
+
+@app.post("/api/h3story/stories/reset-demo")
+async def api_h3story_reset_demo() -> dict[str, Any]:
+    story = h3_story_mgr.reset_demo_story()
+    return {"ok": True, "story": story, "stories": h3_story_mgr.list_stories()}
+
+
+@app.get("/api/h3story/stories/{story_id}")
+async def api_h3story_get(story_id: str) -> dict[str, Any]:
+    try:
+        story = h3_story_mgr.get_story(story_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "story": story}
+
+
+@app.post("/api/h3story/stories/{story_id}/select-node")
+async def api_h3story_select_node(story_id: str, req: H3StorySelectNodeRequest) -> dict[str, Any]:
+    try:
+        story = h3_story_mgr.select_node(story_id, req.node_id)
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "story": story}
+
+
+@app.post("/api/h3story/stories/{story_id}/cards/upload")
+async def api_h3story_upload_card(
+    story_id: str,
+    card_type: str = "character",
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传图片为空")
+    url = h3_story_mgr.save_uploaded_card_image(file.filename or "card.png", raw, card_type=card_type)
+    return {"ok": True, "image_url": url}
+
+
+@app.post("/api/h3story/stories/{story_id}/cards")
+async def api_h3story_upsert_card(story_id: str, req: H3StoryCardUpsertRequest) -> dict[str, Any]:
+    try:
+        return h3_story_mgr.upsert_card(story_id, req.card_type, req.model_dump())
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/h3story/stories/{story_id}/cards/{card_type}/{card_id}")
+async def api_h3story_delete_card(story_id: str, card_type: str, card_id: str) -> dict[str, Any]:
+    try:
+        return h3_story_mgr.delete_card(story_id, card_type, card_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/h3story/stories/{story_id}/cards/{card_type}/{card_id}/generate")
+async def api_h3story_gen_card(story_id: str, card_type: str, card_id: str, req: H3StoryCardGenRequest) -> dict[str, Any]:
+    cfg = h3_story_mgr.get_config()
+    job = h3_story_mgr.start_card_image_job(
+        story_id=story_id,
+        card_type=card_type,
+        card_id=card_id,
+        prompt=req.prompt,
+        quality=req.quality or cfg.get("default_quality", "fast"),
+        engine_pref=req.engine or cfg.get("default_engine", "auto"),
+        comfy_url_override=req.comfy_url or cfg.get("comfy_url", ""),
+        image_comfy_url_override=req.image_comfy_url or cfg.get("image_comfy_url", ""),
+    )
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/h3story/stories/{story_id}/advance")
+async def api_h3story_advance(story_id: str, req: H3StoryAdvanceRequest) -> dict[str, Any]:
+    llm_url, llm_model, is_local = _resolve_llm_target(req.llm_url, req.llm_model)
+    disable_reasoning = _should_disable_reasoning(llm_url, llm_model, is_local)
+    try:
+        story, new_node, source_tag = await h3_story_mgr.advance_story(
+            story_id=story_id,
+            choice_text=req.choice_text,
+            parent_node_id=req.parent_node_id,
+            llm_url=llm_url,
+            llm_model=llm_model,
+            api_key=req.api_key,
+            disable_reasoning=disable_reasoning,
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cfg = h3_story_mgr.get_config()
+    auto_media = (req.auto_media or cfg.get("auto_generate_media") or "video").strip().lower()
+    quality = req.quality or cfg.get("default_quality", "fast")
+    video_mode = req.video_mode or cfg.get("default_video_mode", "fl2va")
+    engine_pref = req.engine or cfg.get("default_engine", "auto")
+    cloud_model = req.cloud_video_model or cfg.get("cloud_video_model", "MiniMax-H3-Highspeed")
+    comfy_url = req.comfy_url or cfg.get("comfy_url", "")
+    image_comfy_url = req.image_comfy_url or cfg.get("image_comfy_url", "")
+    use_prev = cfg.get("use_prev_last_frame", True) if req.use_prev_last_frame is None else bool(req.use_prev_last_frame)
+    duration = req.video_duration or cfg.get("video_duration", 10)
+    resolution = req.video_resolution or cfg.get("video_resolution", "480P")
+
+    media_job = None
+    image_job = None
+    video_job = None
+
+    if auto_media == "video":
+        video_job = h3_story_mgr.start_node_video_job(
+            story_id=story_id,
+            node_id=new_node["id"],
+            quality=quality,
+            video_mode=video_mode,
+            engine_pref=engine_pref,
+            cloud_model_override=cloud_model,
+            comfy_url_override=comfy_url,
+            use_prev_last_frame=use_prev,
+            duration_override=duration,
+            resolution_override=resolution,
+        )
+        media_job = video_job
+    elif auto_media == "both":
+        media_job = h3_story_mgr.start_node_chained_media_job(
+            story_id=story_id,
+            node_id=new_node["id"],
+            quality=quality,
+            video_mode=video_mode,
+            engine_pref=engine_pref,
+            cloud_model_override=cloud_model,
+            comfy_url_override=comfy_url,
+            image_comfy_url_override=image_comfy_url,
+            use_prev_last_frame=use_prev,
+            duration_override=duration,
+            resolution_override=resolution,
+        )
+        video_job = media_job
+    elif auto_media == "image":
+        eng = await asyncio.to_thread(h3_story_mgr.probe_engines, comfy_url, image_comfy_url)
+        can_img = (
+            (engine_pref == "minimax_cloud" and eng.get("cloud_configured"))
+            or (engine_pref == "comfy_local" and eng.get("can_local_image"))
+            or (engine_pref == "auto" and (eng.get("can_local_image") or eng.get("cloud_configured")))
+        )
+        if can_img:
+            image_job = h3_story_mgr.start_node_image_job(
+                story_id=story_id,
+                node_id=new_node["id"],
+                quality=quality,
+                engine_pref=engine_pref,
+                comfy_url_override=comfy_url,
+                image_comfy_url_override=image_comfy_url,
+                use_prev_last_frame=use_prev,
+            )
+            media_job = image_job
+        elif eng.get("cloud_configured") or eng.get("can_local_fl2va") or eng.get("can_local_ref2va"):
+            # 若环境未装本地生图模型且未配置云端，自动无缝切到 480P·10s 视频生成，不留空白占位页
+            video_job = h3_story_mgr.start_node_video_job(
+                story_id=story_id,
+                node_id=new_node["id"],
+                quality=quality,
+                video_mode=video_mode,
+                engine_pref=engine_pref,
+                cloud_model_override=cloud_model,
+                comfy_url_override=comfy_url,
+                use_prev_last_frame=use_prev,
+                duration_override=duration,
+                resolution_override=resolution,
+            )
+            media_job = video_job
+
+    return {
+        "ok": True,
+        "story": story,
+        "node": new_node,
+        "source": source_tag,
+        "auto_media": auto_media,
+        "media_job": media_job,
+        "image_job": image_job,
+        "video_job": video_job,
+        "auto_video_after_image": False,
+    }
+
+
+@app.post("/api/h3story/stories/{story_id}/nodes/{node_id}/generate-image")
+async def api_h3story_node_image(story_id: str, node_id: str, req: H3StoryMediaGenRequest) -> dict[str, Any]:
+    cfg = h3_story_mgr.get_config()
+    try:
+        job = h3_story_mgr.start_node_image_job(
+            story_id=story_id,
+            node_id=node_id,
+            quality=req.quality or cfg.get("default_quality", "fast"),
+            engine_pref=req.engine or cfg.get("default_engine", "auto"),
+            prompt_override=req.prompt_override,
+            comfy_url_override=req.comfy_url or cfg.get("comfy_url", ""),
+            image_comfy_url_override=req.image_comfy_url or cfg.get("image_comfy_url", ""),
+            use_prev_last_frame=req.use_prev_last_frame,
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/h3story/stories/{story_id}/nodes/{node_id}/generate-video")
+async def api_h3story_node_video(story_id: str, node_id: str, req: H3StoryMediaGenRequest) -> dict[str, Any]:
+    cfg = h3_story_mgr.get_config()
+    try:
+        job = h3_story_mgr.start_node_video_job(
+            story_id=story_id,
+            node_id=node_id,
+            quality=req.quality or cfg.get("default_quality", "fast"),
+            video_mode=req.video_mode or cfg.get("default_video_mode", "fl2va"),
+            engine_pref=req.engine or cfg.get("default_engine", "auto"),
+            cloud_model_override=req.cloud_video_model or cfg.get("cloud_video_model", "MiniMax-H3-Highspeed"),
+            prompt_override=req.prompt_override,
+            comfy_url_override=req.comfy_url or cfg.get("comfy_url", ""),
+            use_prev_last_frame=req.use_prev_last_frame,
+            duration_override=req.video_duration or cfg.get("video_duration", 10),
+            resolution_override=req.video_resolution or cfg.get("video_resolution", "480P"),
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/h3story/jobs/{job_id}")
+async def api_h3story_job(job_id: str) -> dict[str, Any]:
+    job = h3_story_mgr.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return {"ok": True, "job": job}
+
+
+# ---------- 通用 MiniMax H3 Image 生图 / 参考图编辑 API ----------
+
+
+@app.get("/api/h3image/status")
+async def api_h3image_status(image_comfy_url: str = "") -> dict[str, Any]:
+    cfg = h3_story_mgr.get_config()
+    engines = await asyncio.to_thread(
+        h3_story_mgr.probe_engines,
+        cfg.get("comfy_url", ""),
+        image_comfy_url or cfg.get("image_comfy_url", ""),
+    )
+    return {
+        "ok": True,
+        "online": bool(engines.get("image_comfy_online")),
+        "ready": bool(engines.get("can_local_image")),
+        "image_comfy_url": engines.get("image_comfy_url") or COMFY_IMAGE_URL,
+        "image_node_ready": bool(engines.get("image_node_ready")),
+        "model": engines.get("image_model") or "",
+        "clip_model": engines.get("image_clip_model") or "",
+        "vae": engines.get("image_vae") or "",
+        "vram_free_gb": engines.get("image_vram_free_gb") or engines.get("vram_free_gb") or 0.0,
+        "vram_total_gb": engines.get("image_vram_total_gb") or engines.get("vram_total_gb") or 0.0,
+        "aspect_sizes": {k: list(v) for k, v in H3_IMAGE_ASPECT_SIZES.items()},
+        "history": h3_story_mgr.list_free_images(limit=16),
+    }
+
+
+@app.post("/api/h3image/upload-ref")
+async def api_h3image_upload_ref(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传参考图为空")
+    url = h3_story_mgr.save_free_ref_image(file.filename or "ref.png", raw)
+    return {"ok": True, "image_url": url}
+
+
+@app.post("/api/h3image/generate")
+async def api_h3image_generate(req: H3ImageGenerateRequest) -> dict[str, Any]:
+    cfg = h3_story_mgr.get_config()
+    try:
+        job = h3_story_mgr.start_free_image_job(
+            prompt=req.prompt,
+            ref_urls=req.ref_urls,
+            aspect_ratio=req.aspect_ratio or "9:16",
+            width=req.width,
+            height=req.height,
+            steps=req.steps or 6,
+            seed=req.seed,
+            engine_pref=req.engine or "comfy_local",
+            comfy_url_override=req.comfy_url or cfg.get("comfy_url", ""),
+            image_comfy_url_override=req.image_comfy_url or cfg.get("image_comfy_url", ""),
+            set_as_anchor=req.set_as_anchor,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/h3image/jobs/{job_id}")
+async def api_h3image_job(job_id: str) -> dict[str, Any]:
+    job = h3_story_mgr.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/h3image/history")
+async def api_h3image_history(limit: int = 24) -> dict[str, Any]:
+    return {"ok": True, "items": h3_story_mgr.list_free_images(limit=max(1, min(60, limit)))}
+
+
+@app.post("/api/h3image/set-anchor")
+async def api_h3image_set_anchor(req: H3ImageSetAnchorRequest) -> dict[str, Any]:
+    global _comfy_anchor_uploaded
+    src = h3_story_mgr._resolve_asset_path(req.image_url)
+    if not src or not src.exists():
+        raise HTTPException(status_code=404, detail="找不到目标图片文件")
+    dest = ASSETS_DIR / "anchor.png"
+    shutil.copy2(src, dest)
+    _comfy_anchor_uploaded = None
+    return {"ok": True, "anchor_url": f"/assets/anchor.png?t={int(time.time())}"}
+
+
 @app.post("/api/lipsync")
 async def api_lipsync(req: LipSyncRequest) -> dict[str, Any]:
-    global _lipsync_busy
+    global _lipsync_busy, _cloud_lipsync_inflight
     text = clean_spoken_text(req.text)
     if not text:
         raise HTTPException(status_code=400, detail="文本不能为空")
@@ -2138,6 +2862,60 @@ async def api_lipsync(req: LipSyncRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"语音合成失败: {exc}") from exc
 
+    q = (req.quality or "api_highspeed_480p").strip()
+    prov = (req.provider or "auto").strip().lower()
+    has_cloud = minimax_cloud.is_configured(req.minimax_api_key)
+    use_cloud = (
+        prov == "minimax_api"
+        or q in CLOUD_LIPSYNC_PRESETS
+        or (prov == "auto" and has_cloud)
+    )
+
+    # 若选择的是本地 Comfy 档位但用户强制 auto 且 Comfy 离线，则自动无缝切云端高速接口
+    if prov == "auto" and q in LIPSYNC_PRESETS and has_cloud:
+        comfy_alive = False
+        try:
+            async with httpx.AsyncClient(timeout=1.2, trust_env=False) as c:
+                r = await c.get(f"{COMFY_URL}/system_stats")
+                comfy_alive = r.status_code == 200
+        except Exception:
+            comfy_alive = False
+        use_cloud = not comfy_alive
+        if use_cloud:
+            q = "api_highspeed_768p" if q == "hd" else "api_highspeed_480p"
+
+    if use_cloud:
+        cloud_q = q if q in CLOUD_LIPSYNC_PRESETS else "api_highspeed_480p"
+        async with _cloud_lipsync_sem:
+            _cloud_lipsync_inflight += 1
+            try:
+                # 若原 TTS 已是 MP3 且非 WAV，直接上传更小更快；若是 WAV 同样原生支持
+                upload_bytes = audio_bytes if ("mpeg" in media_type or "mp3" in media_type) else wav_bytes
+                upload_is_wav = upload_bytes[:4] == b"RIFF"
+                clip_path, elapsed_s, model_label = await asyncio.to_thread(
+                    minimax_cloud.generate_lipsync_video,
+                    upload_bytes,
+                    upload_is_wav,
+                    duration_s,
+                    cloud_q,
+                    req.emotion,
+                    req.minimax_api_key,
+                )
+                _prune_old_clips()
+                return {
+                    "ok": True,
+                    "video_url": f"/assets/clips/{clip_path.name}",
+                    "duration": round(duration_s, 2),
+                    "elapsed_s": elapsed_s,
+                    "tts_engine": eng,
+                    "provider": "minimax_api",
+                    "model_label": model_label,
+                }
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"MiniMax 云端视频生成失败: {exc}") from exc
+            finally:
+                _cloud_lipsync_inflight = max(0, _cloud_lipsync_inflight - 1)
+
     async with _lipsync_lock:
         _lipsync_busy = True
         try:
@@ -2146,7 +2924,7 @@ async def api_lipsync(req: LipSyncRequest) -> dict[str, Any]:
                 wav_bytes,
                 is_wav,
                 duration_s,
-                req.quality,
+                q,
                 req.emotion,
             )
             return {
@@ -2155,6 +2933,8 @@ async def api_lipsync(req: LipSyncRequest) -> dict[str, Any]:
                 "duration": round(duration_s, 2),
                 "elapsed_s": elapsed_s,
                 "tts_engine": eng,
+                "provider": "comfy",
+                "model_label": f"本地 ComfyUI H3 ({q})",
             }
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"音画同步生成失败: {exc}") from exc
@@ -2227,6 +3007,87 @@ async def api_vrm_upload(file: UploadFile = File(...)) -> dict[str, Any]:
         "name": safe_name,
         "url": f"/assets/vrm/{urllib.parse.quote(safe_name)}",
         "size_mb": round(len(data) / 1048576, 2),
+    }
+
+
+BUILTIN_MOTION_META: dict[str, dict[str, Any]] = {
+    "Sit_Sofa.vrma":   {"label": "坐到沙发", "icon": "🛋️", "category": "生活起居", "loop": True,  "seat": True,  "order": 1},
+    "Walk.vrma":       {"label": "自然漫步", "icon": "🚶", "category": "生活起居", "loop": True,  "seat": False, "order": 2},
+    "Stretch.vrma":    {"label": "惬意伸懒腰", "icon": "🙆", "category": "生活起居", "loop": False, "seat": False, "order": 3},
+    "Drink_Tea.vrma":  {"label": "端杯品茶", "icon": "🍵", "category": "生活起居", "loop": False, "seat": False, "order": 4},
+    "Relax.vrma":      {"label": "放松舒展", "icon": "😌", "category": "生活起居", "loop": False, "seat": False, "order": 5},
+    "Sleepy.vrma":     {"label": "犯困打盹", "icon": "😪", "category": "生活起居", "loop": False, "seat": False, "order": 6},
+    "Greeting.vrma":   {"label": "热情招呼", "icon": "👋", "category": "互动社交", "loop": False, "seat": False, "order": 10},
+    "Clapping.vrma":   {"label": "鼓掌喝彩", "icon": "👏", "category": "互动社交", "loop": False, "seat": False, "order": 11},
+    "Bow.vrma":        {"label": "礼貌鞠躬", "icon": "🙇", "category": "互动社交", "loop": False, "seat": False, "order": 12},
+    "Goodbye.vrma":    {"label": "挥手告别", "icon": "🙋", "category": "互动社交", "loop": False, "seat": False, "order": 13},
+    "PeaceSign.vrma":  {"label": "比耶卖萌", "icon": "✌️", "category": "互动社交", "loop": False, "seat": False, "order": 14},
+    "Thinking.vrma":   {"label": "全身思考", "icon": "🤔", "category": "情绪反应", "loop": False, "seat": False, "order": 20},
+    "LookAround.vrma": {"label": "四处张望", "icon": "👀", "category": "情绪反应", "loop": False, "seat": False, "order": 21},
+    "Blush.vrma":      {"label": "害羞脸红", "icon": "😊", "category": "情绪反应", "loop": False, "seat": False, "order": 22},
+    "Surprised.vrma":  {"label": "惊喜一跳", "icon": "😮", "category": "情绪反应", "loop": False, "seat": False, "order": 23},
+    "Dance.vrma":      {"label": "律动热舞", "icon": "💃", "category": "趣味表演", "loop": True,  "seat": False, "order": 30},
+    "Jump.vrma":       {"label": "开心跳跃", "icon": "🦘", "category": "趣味表演", "loop": False, "seat": False, "order": 31},
+    "Spin.vrma":       {"label": "优雅转圈", "icon": "🌀", "category": "趣味表演", "loop": False, "seat": False, "order": 32},
+    "ModelPose.vrma":  {"label": "模特定格", "icon": "✨", "category": "趣味表演", "loop": False, "seat": False, "order": 33},
+    "Squat.vrma":      {"label": "活力深蹲", "icon": "🏋️", "category": "趣味表演", "loop": False, "seat": False, "order": 34},
+}
+
+
+@app.get("/api/motion/list")
+async def api_motion_list() -> dict[str, Any]:
+    files = [
+        p for p in VRMA_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in (".vrma", ".fbx")
+    ]
+    def _sort_key(p: Path):
+        meta = BUILTIN_MOTION_META.get(p.name)
+        return (0 if meta else 1, meta["order"] if meta else 999, p.name.lower())
+
+    files.sort(key=_sort_key)
+    motions = []
+    for p in files:
+        meta = BUILTIN_MOTION_META.get(p.name) or {}
+        ext = p.suffix.lower().lstrip(".")
+        motions.append({
+            "id": p.stem,
+            "name": p.name,
+            "label": meta.get("label") or p.stem.replace("_", " "),
+            "icon": meta.get("icon") or ("🎞️" if ext == "fbx" else "🎬"),
+            "category": meta.get("category") or "自定义动作",
+            "format": ext,
+            "loop": bool(meta.get("loop", False)),
+            "seat": bool(meta.get("seat", False)),
+            "url": f"/assets/vrma/{urllib.parse.quote(p.name)}",
+            "size_kb": round(p.stat().st_size / 1024, 1),
+        })
+    return {"motions": motions}
+
+
+@app.post("/api/motion/upload")
+async def api_motion_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    name = Path(file.filename or "custom.vrma").name
+    ext = Path(name).suffix.lower()
+    if ext not in (".vrma", ".fbx"):
+        raise HTTPException(status_code=400, detail="仅支持 .vrma（VRM 动画）或 .fbx（Mixamo 动作）文件")
+    safe_name = re.sub(r"[^\w\u4e00-\u9fff.\-]", "_", name)
+    dest = VRMA_DIR / safe_name
+    dest.write_bytes(data)
+    return {
+        "ok": True,
+        "id": Path(safe_name).stem,
+        "name": safe_name,
+        "label": Path(safe_name).stem.replace("_", " "),
+        "icon": "🎞️" if ext == ".fbx" else "🎬",
+        "category": "自定义动作",
+        "format": ext.lstrip("."),
+        "loop": False,
+        "seat": False,
+        "url": f"/assets/vrma/{urllib.parse.quote(safe_name)}",
+        "size_kb": round(len(data) / 1024, 1),
     }
 
 

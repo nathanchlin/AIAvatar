@@ -13,6 +13,7 @@
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",
     "@pixiv/three-vrm": "^3.3.3",
+    "@pixiv/three-vrm-animation": "3.3.3",
     "three": "^0.170.0"
   }
 }

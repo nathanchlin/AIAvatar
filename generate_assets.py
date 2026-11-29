@@ -31,6 +31,7 @@ import httpx
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
+COMFY_IMAGE_URL = os.environ.get("COMFY_IMAGE_URL", "http://127.0.0.1:8189").rstrip("/")
 
 # 质量档位配置：debug 档追求极致生成速度，hd 档用于正式效果
 QUALITY_PRESETS = {
@@ -123,13 +124,20 @@ def upload_image(client: httpx.Client, image_path: Path) -> str:
     return resp["name"]
 
 
-def queue_and_wait(client: httpx.Client, prompt_graph: dict[str, Any], label: str, timeout_s: int = 900) -> dict[str, Any]:
+def queue_and_wait(
+    client: httpx.Client,
+    prompt_graph: dict[str, Any],
+    label: str,
+    timeout_s: int = 900,
+    base_url: str = "",
+) -> dict[str, Any]:
+    target_url = (base_url or COMFY_URL).rstrip("/")
     payload = {"prompt": prompt_graph}
-    r = client.post(f"{COMFY_URL}/prompt", json=payload)
+    r = client.post(f"{target_url}/prompt", json=payload)
     if r.status_code != 200:
         raise RuntimeError(f"[{label}] ComfyUI /prompt 报错 ({r.status_code}): {r.text}")
     prompt_id = r.json()["prompt_id"]
-    print(f"[{label}] 已提交 ComfyUI 任务: {prompt_id}", flush=True)
+    print(f"[{label}] 已提交 ComfyUI 任务 ({target_url}): {prompt_id}", flush=True)
 
     t0 = time.time()
     last_log = 0.0
@@ -137,7 +145,7 @@ def queue_and_wait(client: httpx.Client, prompt_graph: dict[str, Any], label: st
         elapsed = time.time() - t0
         if elapsed > timeout_s:
             raise TimeoutError(f"[{label}] 生成超时 ({timeout_s}s)")
-        hr = client.get(f"{COMFY_URL}/history/{prompt_id}")
+        hr = client.get(f"{target_url}/history/{prompt_id}")
         hr.raise_for_status()
         hist = hr.json()
         if prompt_id in hist:
@@ -168,7 +176,8 @@ def extract_first_output_file(entry: dict[str, Any]) -> dict[str, Any]:
     raise RuntimeError(f"未在 ComfyUI 输出中找到文件: {json.dumps(outputs, ensure_ascii=False)}")
 
 
-def download_comfy_file(client: httpx.Client, file_info: dict[str, Any], dest: Path) -> Path:
+def download_comfy_file(client: httpx.Client, file_info: dict[str, Any], dest: Path, base_url: str = "") -> Path:
+    target_url = (base_url or COMFY_URL).rstrip("/")
     params = urllib.parse.urlencode(
         {
             "filename": file_info["filename"],
@@ -176,7 +185,7 @@ def download_comfy_file(client: httpx.Client, file_info: dict[str, Any], dest: P
             "type": file_info.get("type", "output"),
         }
     )
-    url = f"{COMFY_URL}/view?{params}"
+    url = f"{target_url}/view?{params}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     with client.stream("GET", url) as resp:
         resp.raise_for_status()
@@ -186,12 +195,41 @@ def download_comfy_file(client: httpx.Client, file_info: dict[str, Any], dest: P
     return dest
 
 
-def build_anchor_image_graph(prompt_text: str, width: int, height: int, steps: int, seed: int) -> dict[str, Any]:
+def detect_image_comfy_target(client: httpx.Client) -> tuple[str, str]:
+    """自动选择具备 MiniMaxH3ImageConditioning 节点的 ComfyUI 地址与已安装的图像模型名。"""
+    candidates = [COMFY_IMAGE_URL, COMFY_URL] if COMFY_IMAGE_URL != COMFY_URL else [COMFY_URL]
+    for base in candidates:
+        try:
+            r = client.get(f"{base}/object_info/MiniMaxH3ImageConditioning", timeout=4.0)
+            if r.status_code != 200 or "MiniMaxH3ImageConditioning" not in (r.json() or {}):
+                continue
+            ru = client.get(f"{base}/object_info/UNETLoader", timeout=4.0)
+            unets = []
+            if ru.status_code == 200:
+                d = ru.json().get("UNETLoader", {}).get("input", {}).get("required", {}).get("unet_name", [[]])
+                unets = [str(x) for x in d[0]] if d and isinstance(d[0], list) else []
+            for pat in ("minimax_h3_image_pruned_int8", "minimax_h3_image_pruned", "minimax_h3_image"):
+                for item in unets:
+                    if pat in item.lower():
+                        return base, item
+        except Exception:
+            continue
+    return COMFY_IMAGE_URL, "minimax_h3_image_pruned_int8_convrot.safetensors"
+
+
+def build_anchor_image_graph(
+    prompt_text: str,
+    width: int,
+    height: int,
+    steps: int,
+    seed: int,
+    unet_name: str = "minimax_h3_image_pruned_int8_convrot.safetensors",
+) -> dict[str, Any]:
     return {
         "1": {
             "class_type": "UNETLoader",
             "inputs": {
-                "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+                "unet_name": unet_name,
                 "weight_dtype": "default",
             },
         },
@@ -392,13 +430,14 @@ def build_video_state_graph(
     }
 
 
-def free_comfy_vram(client: httpx.Client) -> None:
+def free_comfy_vram(client: httpx.Client, base_url: str = "") -> None:
+    target_url = (base_url or COMFY_URL).rstrip("/")
     try:
-        r = client.post(f"{COMFY_URL}/free", json={"unload_models": True, "free_memory": True})
+        r = client.post(f"{target_url}/free", json={"unload_models": True, "free_memory": True})
         if r.status_code == 200:
-            print("[ComfyUI] 已请求释放显存缓存", flush=True)
+            print(f"[ComfyUI] 已请求释放显存缓存 ({target_url})", flush=True)
     except Exception as e:
-        print(f"[ComfyUI] 释放显存跳过: {e}", flush=True)
+        print(f"[ComfyUI] 释放显存跳过 ({target_url}): {e}", flush=True)
 
 
 async def generate_startle_sfx(dest: Path, voice: str = "zh-CN-XiaoyiNeural") -> bool:
@@ -454,20 +493,24 @@ def main() -> None:
         elif args.skip_anchor and anchor_dest.exists():
             print(f"[Anchor] 复用已有锚点图: {anchor_dest}", flush=True)
         else:
-            print("[Anchor] 正在用本地 MiniMax H3 Image 生成角色基准图...", flush=True)
+            img_base, img_unet = detect_image_comfy_target(client)
+            print(f"[Anchor] 正在用本地 MiniMax H3 Image ({img_base} · {img_unet}) 生成角色基准图...", flush=True)
+            if img_base != COMFY_URL:
+                free_comfy_vram(client, COMFY_URL)
             img_graph = build_anchor_image_graph(
                 prompt_text=args.anchor_prompt,
                 width=preset["img_width"],
                 height=preset["img_height"],
                 steps=preset["img_steps"],
                 seed=args.seed,
+                unet_name=img_unet,
             )
-            entry = queue_and_wait(client, img_graph, "AnchorImage")
+            entry = queue_and_wait(client, img_graph, "AnchorImage", base_url=img_base)
             file_info = extract_first_output_file(entry)
-            download_comfy_file(client, file_info, anchor_dest)
+            download_comfy_file(client, file_info, anchor_dest, base_url=img_base)
             print(f"[Anchor] 已保存: {anchor_dest} ({anchor_dest.stat().st_size // 1024} KB)", flush=True)
-            # 切模型前释放图像模型显存，防止 12GB 显存切换视频模型时抖动
-            free_comfy_vram(client)
+            # 切模型前释放图像模型显存，防止双 ComfyUI 切换视频模型时 OOM
+            free_comfy_vram(client, img_base)
 
         uploaded_name = upload_image(client, anchor_dest)
         print(f"[Upload] 锚点图已上传至 ComfyUI input: {uploaded_name}", flush=True)
